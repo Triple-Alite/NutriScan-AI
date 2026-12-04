@@ -43,3 +43,17 @@
     scroll-behavior: auto !important;
   }
 }
+
+@media print {
+  header,
+  footer,
+  nav[aria-label="Workspace tools"],
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #FFFFFF !important;
+    color: #1F2923 !important;
+  }
+}
+

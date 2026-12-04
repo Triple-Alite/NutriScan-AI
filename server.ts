@@ -33,8 +33,10 @@ import {
   applyCookingMethodAdjustment,
   askNutritionAssistant,
   extractNutritionLabelWithGemini,
+  generateDailyCoachBrief,
   generateMealPlanWithGemini,
   generateRecommendationsWithGemini,
+  parseNaturalLanguageMeal,
 } from './src/server/advancedServices.ts';
 import type {
   AnalyzedFoodItem,
@@ -46,9 +48,13 @@ import type {
   FoodScanRecord,
   GroceryItem,
   HealthInsights,
+  HydrationLog,
   MealPlanDay,
   MealPlanRecord,
   MealSlot,
+  SavedMealItemSnapshot,
+  SavedMealTemplate,
+  UserNutritionTargets,
   WeeklyReportData,
 } from './src/shared/types.ts';
 
@@ -935,6 +941,69 @@ app.put('/api/user/password', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ success: true });
 });
 
+const DEFAULT_TARGETS: UserNutritionTargets = {
+  dailyCalories: 2000,
+  proteinGrams: 90,
+  carbsGrams: 240,
+  fatGrams: 65,
+  fibreGrams: 28,
+  waterMl: 2500,
+  goalMode: 'maintain',
+};
+
+function getTargetsForUser(userId: string): UserNutritionTargets {
+  const row = db
+    .prepare(
+      `SELECT daily_calories as dailyCalories, protein_grams as proteinGrams,
+              carbs_grams as carbsGrams, fat_grams as fatGrams,
+              fibre_grams as fibreGrams, water_ml as waterMl,
+              goal_mode as goalMode, updated_at as updatedAt
+       FROM user_targets WHERE user_id = ?`
+    )
+    .get(userId) as unknown as UserNutritionTargets | undefined;
+  return row ?? DEFAULT_TARGETS;
+}
+
+app.get('/api/user/targets', requireAuth, (req: AuthenticatedRequest, res) => {
+  res.json({ targets: getTargetsForUser(req.userId!) });
+});
+
+app.put('/api/user/targets', requireAuth, (req: AuthenticatedRequest, res) => {
+  const body = req.body ?? {};
+  const clampInt = (val: unknown, fallback: number, min: number, max: number) => {
+    const n = Math.round(Number(val));
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+
+  const dailyCalories = clampInt(body.dailyCalories, 2000, 1000, 6000);
+  const proteinGrams = clampInt(body.proteinGrams, 90, 25, 400);
+  const carbsGrams = clampInt(body.carbsGrams, 240, 20, 800);
+  const fatGrams = clampInt(body.fatGrams, 65, 15, 300);
+  const fibreGrams = clampInt(body.fibreGrams, 28, 10, 100);
+  const waterMl = clampInt(body.waterMl, 2500, 500, 8000);
+  const goalMode =
+    body.goalMode === 'lose' || body.goalMode === 'gain' ? body.goalMode : 'maintain';
+
+  db.prepare(
+    `INSERT INTO user_targets (
+       user_id, daily_calories, protein_grams, carbs_grams, fat_grams,
+       fibre_grams, water_ml, goal_mode, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(user_id) DO UPDATE SET
+       daily_calories = excluded.daily_calories,
+       protein_grams = excluded.protein_grams,
+       carbs_grams = excluded.carbs_grams,
+       fat_grams = excluded.fat_grams,
+       fibre_grams = excluded.fibre_grams,
+       water_ml = excluded.water_ml,
+       goal_mode = excluded.goal_mode,
+       updated_at = datetime('now')`
+  ).run(req.userId!, dailyCalories, proteinGrams, carbsGrams, fatGrams, fibreGrams, waterMl, goalMode);
+
+  res.json({ targets: getTargetsForUser(req.userId!) });
+});
+
 // ==========================================
 // ADMINISTRATION (PROTECTED)
 // ==========================================
@@ -1083,11 +1152,62 @@ app.post(
 
       let prefs: DietaryPreference[] = ['balanced'];
       let recentMealsSummary = '';
+      let todayContextSummary = '';
       let priorHistory: AssistantMessage[] = Array.isArray(history) ? history.slice(-8) : [];
 
       if (req.userId) {
         const profile = mapUserProfile(req.userId);
         if (profile) prefs = profile.dietaryPreferences;
+
+        const todayKey = new Date().toISOString().slice(0, 10);
+        const userTargets = getTargetsForUser(req.userId);
+        const todayScanAgg = db
+          .prepare(
+            `SELECT COALESCE(SUM(total_calories), 0) as cals,
+                    COALESCE(SUM(total_protein), 0) as pro,
+                    COALESCE(SUM(total_carbs), 0) as carbs,
+                    COALESCE(SUM(total_fat), 0) as fat,
+                    COALESCE(SUM(total_fibre), 0) as fibre
+             FROM food_scans WHERE user_id = ? AND date(created_at) = ?`
+          )
+          .get(req.userId, todayKey) as {
+          cals: number;
+          pro: number;
+          carbs: number;
+          fat: number;
+          fibre: number;
+        };
+        const todayLogAgg = db
+          .prepare(
+            `SELECT COALESCE(SUM(calories), 0) as cals,
+                    COALESCE(SUM(protein), 0) as pro,
+                    COALESCE(SUM(carbohydrates), 0) as carbs,
+                    COALESCE(SUM(fat), 0) as fat,
+                    COALESCE(SUM(fibre), 0) as fibre
+             FROM daily_meal_logs WHERE user_id = ? AND log_date = ?`
+          )
+          .get(req.userId, todayKey) as {
+          cals: number;
+          pro: number;
+          carbs: number;
+          fat: number;
+          fibre: number;
+        };
+        const todayHydAgg = db
+          .prepare(
+            `SELECT COALESCE(SUM(amount_ml), 0) as waterMl
+             FROM hydration_logs WHERE user_id = ? AND log_date = ?`
+          )
+          .get(req.userId, todayKey) as { waterMl: number };
+
+        const tCal = Math.round((todayScanAgg.cals || 0) + (todayLogAgg.cals || 0));
+        const tPro = Number(((todayScanAgg.pro || 0) + (todayLogAgg.pro || 0)).toFixed(1));
+        const tCarb = Number(((todayScanAgg.carbs || 0) + (todayLogAgg.carbs || 0)).toFixed(1));
+        const tFat = Number(((todayScanAgg.fat || 0) + (todayLogAgg.fat || 0)).toFixed(1));
+        const tFib = Number(((todayScanAgg.fibre || 0) + (todayLogAgg.fibre || 0)).toFixed(1));
+        const tWater = Math.round(todayHydAgg.waterMl || 0);
+
+        todayContextSummary = `Today (${todayKey}) intake so far: ${tCal} / ${userTargets.dailyCalories} kcal, ${tPro} / ${userTargets.proteinGrams}g protein, ${tCarb} / ${userTargets.carbsGrams}g carbs, ${tFat} / ${userTargets.fatGrams}g fat, ${tFib} / ${userTargets.fibreGrams}g fibre, ${tWater} / ${userTargets.waterMl} ml water (goal mode: ${userTargets.goalMode}).`;
 
         const recentLogs = db
           .prepare(
@@ -1120,6 +1240,7 @@ app.post(
         history: priorHistory,
         dietaryPreferences: prefs,
         recentMealsSummary,
+        todayContextSummary,
       });
 
       const userMsg: AssistantMessage = {
@@ -1352,6 +1473,355 @@ app.delete('/api/tracker/logs/:id', requireAuth, (req: AuthenticatedRequest, res
   }
   res.json({ success: true });
 });
+
+app.get('/api/tracker/hydration', requireAuth, (req: AuthenticatedRequest, res) => {
+  const dateParam = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+  const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(dateParam)
+    ? dateParam
+    : new Date().toISOString().slice(0, 10);
+
+  const logs = db
+    .prepare(
+      `SELECT id, user_id as userId, log_date as logDate, amount_ml as amountMl,
+              beverage, created_at as createdAt
+       FROM hydration_logs
+       WHERE user_id = ? AND log_date = ?
+       ORDER BY datetime(created_at) DESC`
+    )
+    .all(req.userId!, targetDate) as unknown as HydrationLog[];
+
+  const totalMl = logs.reduce((sum, l) => sum + (l.amountMl || 0), 0);
+  res.json({ date: targetDate, logs, totalMl });
+});
+
+app.post('/api/tracker/hydration', requireAuth, (req: AuthenticatedRequest, res) => {
+  const { logDate, amountMl, beverage } = req.body ?? {};
+  const dateStr =
+    typeof logDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(logDate)
+      ? logDate
+      : new Date().toISOString().slice(0, 10);
+  const ml = Math.round(Number(amountMl));
+  if (!Number.isFinite(ml) || ml < 50 || ml > 3000) {
+    res.status(400).json({ error: 'Hydration amount must be between 50 ml and 3000 ml.' });
+    return;
+  }
+  const cleanBev =
+    typeof beverage === 'string' && beverage.trim()
+      ? beverage.trim().slice(0, 40)
+      : 'Water';
+
+  const id = crypto.randomUUID();
+  db.prepare(
+    `INSERT INTO hydration_logs (id, user_id, log_date, amount_ml, beverage)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(id, req.userId!, dateStr, ml, cleanBev);
+
+  const created = db
+    .prepare(
+      `SELECT id, user_id as userId, log_date as logDate, amount_ml as amountMl,
+              beverage, created_at as createdAt
+       FROM hydration_logs WHERE id = ?`
+    )
+    .get(id) as unknown as HydrationLog;
+
+  res.status(201).json({ log: created });
+});
+
+app.delete('/api/tracker/hydration/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const result = db
+    .prepare('DELETE FROM hydration_logs WHERE id = ? AND user_id = ?')
+    .run(String(req.params.id), req.userId!);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Hydration entry not found.' });
+    return;
+  }
+  res.json({ success: true });
+});
+
+// ==========================================
+// NATURAL LANGUAGE QUICK MEAL PARSER
+// ==========================================
+app.post(
+  '/api/tracker/parse-meal',
+  requireAuth,
+  rateLimit(20, 10 * 60 * 1000),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const { text } = req.body ?? {};
+      if (typeof text !== 'string' || text.trim().length < 2 || text.trim().length > 500) {
+        res.status(400).json({ error: 'Please describe your meal (between 2 and 500 characters).' });
+        return;
+      }
+      const profile = mapUserProfile(req.userId!);
+      const items = await parseNaturalLanguageMeal({
+        text: text.trim(),
+        dietaryPreferences: profile?.dietaryPreferences ?? ['balanced'],
+      });
+      res.json({ items });
+    } catch (err) {
+      if (err instanceof GeminiConfigError || err instanceof GeminiUpstreamError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('Quick meal parse error:', err);
+      res.status(500).json({ error: 'Unable to parse that meal description right now.' });
+    }
+  }
+);
+
+// ==========================================
+// SAVED FAVORITE PLATES (REUSABLE MEALS)
+// ==========================================
+app.get('/api/saved-meals', requireAuth, (req: AuthenticatedRequest, res) => {
+  const rows = db
+    .prepare(
+      `SELECT id, user_id as userId, title, meal_slot as mealSlot,
+              total_calories as totalCalories, total_protein as totalProtein,
+              total_carbs as totalCarbs, total_fat as totalFat,
+              total_fibre as totalFibre, items_json as itemsJson,
+              source, created_at as createdAt
+       FROM saved_meals
+       WHERE user_id = ?
+       ORDER BY datetime(created_at) DESC
+       LIMIT 40`
+    )
+    .all(req.userId!) as Array<
+    Omit<SavedMealTemplate, 'items'> & { itemsJson: string }
+  >;
+
+  const meals: SavedMealTemplate[] = rows.map((r) => {
+    let items: SavedMealItemSnapshot[] = [];
+    try {
+      items = JSON.parse(r.itemsJson) as SavedMealItemSnapshot[];
+    } catch {
+      items = [];
+    }
+    return {
+      id: r.id,
+      userId: r.userId,
+      title: r.title,
+      mealSlot: r.mealSlot,
+      totalCalories: r.totalCalories,
+      totalProtein: r.totalProtein,
+      totalCarbs: r.totalCarbs,
+      totalFat: r.totalFat,
+      totalFibre: r.totalFibre,
+      items,
+      source: r.source,
+      createdAt: r.createdAt,
+    };
+  });
+
+  res.json({ meals });
+});
+
+app.post('/api/saved-meals', requireAuth, (req: AuthenticatedRequest, res) => {
+  const { title, mealSlot, items, source } = req.body ?? {};
+  if (typeof title !== 'string' || title.trim().length < 2 || title.trim().length > 140) {
+    res.status(400).json({ error: 'Please provide a valid meal title (2–140 characters).' });
+    return;
+  }
+  const slot: MealSlot =
+    typeof mealSlot === 'string' && VALID_SLOTS.has(mealSlot as MealSlot)
+      ? (mealSlot as MealSlot)
+      : 'lunch';
+  if (!Array.isArray(items) || items.length === 0 || items.length > 20) {
+    res.status(400).json({ error: 'Saved meal must include between 1 and 20 items.' });
+    return;
+  }
+
+  const sanitizedItems: SavedMealItemSnapshot[] = items.map((raw) => {
+    const method: CookingMethod =
+      typeof raw?.cookingMethod === 'string' && VALID_COOKING.has(raw.cookingMethod as CookingMethod)
+        ? (raw.cookingMethod as CookingMethod)
+        : 'original';
+    const amt = Math.max(1, Math.min(5000, Number(raw?.servingAmount) || 100));
+    const cal = Math.max(0, Math.min(10000, Math.round(Number(raw?.calories) || 0)));
+    const pro = Number(Math.max(0, Math.min(500, Number(raw?.protein) || 0)).toFixed(1));
+    const carb = Number(Math.max(0, Math.min(1000, Number(raw?.carbohydrates) || 0)).toFixed(1));
+    const fat = Number(Math.max(0, Math.min(500, Number(raw?.fat) || 0)).toFixed(1));
+    const fib = Number(Math.max(0, Math.min(200, Number(raw?.fibre) || 0)).toFixed(1));
+
+    return {
+      foodName: String(raw?.foodName || 'Food item').trim().slice(0, 140),
+      servingAmount: amt,
+      servingUnit: String(raw?.servingUnit || 'g').trim().slice(0, 16),
+      cookingMethod: method,
+      calories: cal,
+      protein: pro,
+      carbohydrates: carb,
+      fat,
+      fibre: fib,
+      source: String(raw?.source || 'Saved Meal Snapshot').trim().slice(0, 120),
+    };
+  });
+
+  const totalCalories = Math.round(sanitizedItems.reduce((s, i) => s + i.calories, 0));
+  const totalProtein = Number(sanitizedItems.reduce((s, i) => s + i.protein, 0).toFixed(1));
+  const totalCarbs = Number(sanitizedItems.reduce((s, i) => s + i.carbohydrates, 0).toFixed(1));
+  const totalFat = Number(sanitizedItems.reduce((s, i) => s + i.fat, 0).toFixed(1));
+  const totalFibre = Number(sanitizedItems.reduce((s, i) => s + i.fibre, 0).toFixed(1));
+  const cleanSource =
+    typeof source === 'string' && source.trim() ? source.trim().slice(0, 120) : 'Saved User Plate';
+
+  const id = crypto.randomUUID();
+  db.prepare(
+    `INSERT INTO saved_meals (
+       id, user_id, title, meal_slot, total_calories, total_protein,
+       total_carbs, total_fat, total_fibre, items_json, source
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    req.userId!,
+    title.trim(),
+    slot,
+    totalCalories,
+    totalProtein,
+    totalCarbs,
+    totalFat,
+    totalFibre,
+    JSON.stringify(sanitizedItems),
+    cleanSource
+  );
+
+  const createdRow = db
+    .prepare(
+      `SELECT id, user_id as userId, title, meal_slot as mealSlot,
+              total_calories as totalCalories, total_protein as totalProtein,
+              total_carbs as totalCarbs, total_fat as totalFat,
+              total_fibre as totalFibre, source, created_at as createdAt
+       FROM saved_meals WHERE id = ?`
+    )
+    .get(id) as unknown as Omit<SavedMealTemplate, 'items'>;
+
+  res.status(201).json({
+    meal: {
+      ...createdRow,
+      items: sanitizedItems,
+    },
+  });
+});
+
+app.delete('/api/saved-meals/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const result = db
+    .prepare('DELETE FROM saved_meals WHERE id = ? AND user_id = ?')
+    .run(String(req.params.id), req.userId!);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Saved plate not found.' });
+    return;
+  }
+  res.json({ success: true });
+});
+
+// ==========================================
+// DAILY NUTRITION COACH BRIEF
+// ==========================================
+app.post(
+  '/api/dashboard/coach-brief',
+  requireAuth,
+  rateLimit(15, 10 * 60 * 1000),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const profile = mapUserProfile(req.userId!);
+      if (!profile) {
+        res.status(404).json({ error: 'Profile not found.' });
+        return;
+      }
+
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const targets = getTargetsForUser(req.userId!);
+
+      const todayScans = db
+        .prepare(
+          `SELECT meal_title, total_calories, total_protein, total_carbs, total_fat, total_fibre
+           FROM food_scans WHERE user_id = ? AND date(created_at) = ?`
+        )
+        .all(req.userId!, todayKey) as Array<{
+        meal_title: string;
+        total_calories: number;
+        total_protein: number;
+        total_carbs: number;
+        total_fat: number;
+        total_fibre: number;
+      }>;
+
+      const todayLogs = db
+        .prepare(
+          `SELECT food_name, calories, protein, carbohydrates, fat, fibre
+           FROM daily_meal_logs WHERE user_id = ? AND log_date = ?`
+        )
+        .all(req.userId!, todayKey) as Array<{
+        food_name: string;
+        calories: number;
+        protein: number;
+        carbohydrates: number;
+        fat: number;
+        fibre: number;
+      }>;
+
+      const todayHyd = db
+        .prepare(
+          `SELECT COALESCE(SUM(amount_ml), 0) as waterMl
+           FROM hydration_logs WHERE user_id = ? AND log_date = ?`
+        )
+        .get(req.userId!, todayKey) as { waterMl: number };
+
+      const consumed = {
+        calories: Math.round(
+          todayScans.reduce((s, r) => s + r.total_calories, 0) +
+            todayLogs.reduce((s, r) => s + r.calories, 0)
+        ),
+        protein: Number(
+          (
+            todayScans.reduce((s, r) => s + r.total_protein, 0) +
+            todayLogs.reduce((s, r) => s + r.protein, 0)
+          ).toFixed(1)
+        ),
+        carbs: Number(
+          (
+            todayScans.reduce((s, r) => s + r.total_carbs, 0) +
+            todayLogs.reduce((s, r) => s + r.carbohydrates, 0)
+          ).toFixed(1)
+        ),
+        fat: Number(
+          (
+            todayScans.reduce((s, r) => s + r.total_fat, 0) +
+            todayLogs.reduce((s, r) => s + r.fat, 0)
+          ).toFixed(1)
+        ),
+        fibre: Number(
+          (
+            todayScans.reduce((s, r) => s + r.total_fibre, 0) +
+            todayLogs.reduce((s, r) => s + r.fibre, 0)
+          ).toFixed(1)
+        ),
+        waterMl: Math.round(todayHyd.waterMl || 0),
+      };
+
+      const loggedFoodNames = [
+        ...todayScans.map((s) => s.meal_title),
+        ...todayLogs.map((l) => l.food_name),
+      ].slice(0, 12);
+
+      const brief = await generateDailyCoachBrief({
+        firstName: profile.fullName.split(' ')[0] || 'there',
+        dietaryPreferences: profile.dietaryPreferences,
+        targets,
+        consumed,
+        loggedFoodNames,
+      });
+
+      res.json({ brief });
+    } catch (err) {
+      if (err instanceof GeminiConfigError || err instanceof GeminiUpstreamError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('Coach brief error:', err);
+      res.status(500).json({ error: 'Unable to generate nutrition brief right now.' });
+    }
+  }
+);
 
 // ==========================================
 // NUTRITION LABEL OCR SCANNER
@@ -1758,6 +2228,7 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
     protein: number;
     carbohydrates: number;
     fat: number;
+    waterMl: number;
   }[] = [];
 
   for (let i = 6; i >= 0; i--) {
@@ -1773,11 +2244,13 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
       protein: 0,
       carbohydrates: 0,
       fat: 0,
+      waterMl: 0,
     });
   }
 
   const startDate = days[0].date;
   const endDate = days[days.length - 1].date;
+  const userTargets = getTargetsForUser(req.userId!);
 
   const scanRows = db
     .prepare(
@@ -1798,11 +2271,12 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
 
   const logRows = db
     .prepare(
-      `SELECT food_name, calories, protein, carbohydrates, fat, fibre, log_date as d
+      `SELECT meal_slot, food_name, calories, protein, carbohydrates, fat, fibre, log_date as d
        FROM daily_meal_logs
        WHERE user_id = ? AND log_date >= ?`
     )
     .all(req.userId!, startDate) as Array<{
+    meal_slot: MealSlot;
     food_name: string;
     calories: number;
     protein: number;
@@ -1812,10 +2286,44 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
     d: string;
   }>;
 
+  const hydrationRows = db
+    .prepare(
+      `SELECT log_date as d, SUM(amount_ml) as totalMl
+       FROM hydration_logs
+       WHERE user_id = ? AND log_date >= ?
+       GROUP BY log_date`
+    )
+    .all(req.userId!, startDate) as Array<{ d: string; totalMl: number }>;
+
+  // Calculate genuine consecutive active-day streak across scans, meal logs, and hydration
+  const activeDatesRows = db
+    .prepare(
+      `SELECT DISTINCT date(created_at) as d FROM food_scans WHERE user_id = ?
+       UNION
+       SELECT DISTINCT log_date as d FROM daily_meal_logs WHERE user_id = ?
+       UNION
+       SELECT DISTINCT log_date as d FROM hydration_logs WHERE user_id = ?`
+    )
+    .all(req.userId!, req.userId!, req.userId!) as Array<{ d: string }>;
+  const activeDateSet = new Set(activeDatesRows.map((r) => r.d).filter(Boolean));
+  let streakDays = 0;
+  const cursor = new Date();
+  const todayStr = cursor.toISOString().slice(0, 10);
+  if (!activeDateSet.has(todayStr)) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  while (streakDays < 365) {
+    const key = cursor.toISOString().slice(0, 10);
+    if (!activeDateSet.has(key)) break;
+    streakDays += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+
   let totalProtein = 0;
   let totalCarbs = 0;
   let totalFat = 0;
   let totalFibre = 0;
+  const mealSlotTotals = { breakfast: 0, lunch: 0, dinner: 0, snack: 0 };
   const freqMap = new Map<string, { count: number; totalCal: number }>();
 
   for (const s of scanRows) {
@@ -1848,6 +2356,9 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
       bucket.carbohydrates += l.carbohydrates;
       bucket.fat += l.fat;
     }
+    if (l.meal_slot in mealSlotTotals) {
+      mealSlotTotals[l.meal_slot] += Math.round(l.calories);
+    }
     totalProtein += l.protein;
     totalCarbs += l.carbohydrates;
     totalFat += l.fat;
@@ -1860,8 +2371,20 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
     });
   }
 
+  for (const h of hydrationRows) {
+    const bucket = days.find((x) => x.date === h.d);
+    if (bucket) {
+      bucket.waterMl = Math.round(h.totalMl || 0);
+    }
+  }
+
   const totalRecordedCalories = days.reduce((s, d) => s + d.totalCalories, 0);
   const activeDays = days.filter((d) => d.totalCalories > 0).length;
+  const hydrationDays = days.filter((d) => d.waterMl > 0);
+  const avgDailyWaterMl =
+    hydrationDays.length > 0
+      ? Math.round(hydrationDays.reduce((s, d) => s + d.waterMl, 0) / hydrationDays.length)
+      : 0;
 
   const topFoods = Array.from(freqMap.entries())
     .map(([name, stats]) => ({
@@ -1886,6 +2409,11 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
     } else {
       observations.push('Recorded meals show steady dietary fibre contribution on active days.');
     }
+    if (avgDailyWaterMl > 0 && avgDailyWaterMl < userTargets.waterMl * 0.75) {
+      observations.push(
+        `Average logged hydration (${avgDailyWaterMl} ml/day) is below your ${userTargets.waterMl} ml daily goal.`
+      );
+    }
     observations.push(
       'Weekly averages reflect recorded entries only and do not assume unlogged snacks or beverages.'
     );
@@ -1896,8 +2424,12 @@ app.get('/api/reports/weekly', requireAuth, (req: AuthenticatedRequest, res) => 
     endDate,
     totalRecordedCalories,
     avgDailyCalories: activeDays > 0 ? Math.round(totalRecordedCalories / activeDays) : 0,
+    calorieTarget: userTargets.dailyCalories,
+    avgDailyWaterMl,
+    streakDays,
     totalMealsLogged: logRows.length,
     totalScansRecorded: scanRows.length,
+    mealSlotTotals,
     macroTotals: {
       protein: Number(totalProtein.toFixed(1)),
       carbohydrates: Number(totalCarbs.toFixed(1)),

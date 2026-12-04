@@ -288,13 +288,42 @@ export interface BarcodeProductResult {
   disclaimer: string;
 }
 
+export interface UserNutritionTargets {
+  dailyCalories: number;
+  proteinGrams: number;
+  carbsGrams: number;
+  fatGrams: number;
+  fibreGrams: number;
+  waterMl: number;
+  goalMode: 'lose' | 'maintain' | 'gain';
+  updatedAt?: string;
+}
+
+export interface HydrationLog {
+  id: string;
+  userId: string;
+  logDate: string;
+  amountMl: number;
+  beverage: string;
+  createdAt: string;
+}
+
 export interface WeeklyReportData {
   startDate: string;
   endDate: string;
   totalRecordedCalories: number;
   avgDailyCalories: number;
+  calorieTarget: number;
+  avgDailyWaterMl: number;
+  streakDays: number;
   totalMealsLogged: number;
   totalScansRecorded: number;
+  mealSlotTotals: {
+    breakfast: number;
+    lunch: number;
+    dinner: number;
+    snack: number;
+  };
   macroTotals: {
     protein: number;
     carbohydrates: number;
@@ -310,6 +339,7 @@ export interface WeeklyReportData {
     protein: number;
     carbohydrates: number;
     fat: number;
+    waterMl: number;
   }[];
   topFoods: {
     name: string;
@@ -317,4 +347,63 @@ export interface WeeklyReportData {
     avgCalories: number;
   }[];
   observations: string[];
+}
+
+export interface SavedMealItemSnapshot {
+  foodName: string;
+  servingAmount: number;
+  servingUnit: string;
+  cookingMethod: CookingMethod;
+  calories: number;
+  protein: number;
+  carbohydrates: number;
+  fat: number;
+  fibre: number;
+  source: string;
+}
+
+export interface SavedMealTemplate {
+  id: string;
+  userId: string;
+  title: string;
+  mealSlot: MealSlot;
+  totalCalories: number;
+  totalProtein: number;
+  totalCarbs: number;
+  totalFat: number;
+  totalFibre: number;
+  items: SavedMealItemSnapshot[];
+  source: string;
+  createdAt: string;
+}
+
+export interface ParsedQuickMealItem {
+  foodName: string;
+  servingAmount: number;
+  servingUnit: string;
+  cookingMethod: CookingMethod;
+  calories: number;
+  protein: number;
+  carbohydrates: number;
+  fat: number;
+  fibre: number;
+  source: string;
+  catalogId?: string | null;
+}
+
+export interface DailyCoachBrief {
+  headline: string;
+  whatsWorking: string;
+  focusNext: string;
+  suggestedAddition: {
+    title: string;
+    mealSlot: MealSlot;
+    reason: string;
+    calories: number;
+    protein: number;
+    carbohydrates: number;
+    fat: number;
+    fibre: number;
+  };
+  generatedAt: string;
 }

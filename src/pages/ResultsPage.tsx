@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Camera, Check, Edit3, Loader2, Plus, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Bookmark, Camera, Check, Edit3, Loader2, Plus, Printer, RefreshCw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { FoodImage } from '../components/FoodImage';
@@ -43,6 +43,7 @@ export function ResultsPage({
   const [draftItems, setDraftItems] = useState<AnalyzedFoodItem[]>(scan.items);
   const [logSlot, setLogSlot] = useState<MealSlot>('lunch');
   const [loggingMeal, setLoggingMeal] = useState(false);
+  const [savingPlate, setSavingPlate] = useState(false);
   const [logMessage, setLogMessage] = useState<string | null>(null);
   const [logError, setLogError] = useState<string | null>(null);
 
@@ -117,6 +118,40 @@ export function ResultsPage({
     }
   };
 
+  const handleSaveToPlates = async () => {
+    if (!isAuthenticated || savingPlate || scan.items.length === 0) return;
+    setSavingPlate(true);
+    setLogError(null);
+    setLogMessage(null);
+    try {
+      await api.createSavedMeal({
+        title: scan.mealTitle,
+        mealSlot: logSlot,
+        source: 'Saved from AI Photo Scan',
+        items: scan.items.map((item) => {
+          const m = item.portionMultiplier || 1;
+          return {
+            foodName: item.foodName,
+            servingAmount: Math.max(1, Math.round(item.estimatedPortion * m)),
+            servingUnit: item.portionUnit || 'g',
+            cookingMethod: item.cookingMethod || 'original',
+            calories: Math.max(0, Math.round((item.estimatedCalories || 0) * m)),
+            protein: Number(Math.max(0, (item.protein || 0) * m).toFixed(1)),
+            carbohydrates: Number(Math.max(0, (item.carbohydrates || 0) * m).toFixed(1)),
+            fat: Number(Math.max(0, (item.fat || 0) * m).toFixed(1)),
+            fibre: Number(Math.max(0, (item.fibre || 0) * m).toFixed(1)),
+            source: item.nutritionalSource,
+          };
+        }),
+      });
+      setLogMessage(`Saved "${scan.mealTitle}" to your Favorite Plates.`);
+    } catch (err) {
+      setLogError(err instanceof Error ? err.message : 'Unable to save plate template.');
+    } finally {
+      setSavingPlate(false);
+    }
+  };
+
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-8 py-10 space-y-10">
       {/* Top breadcrumb / action bar */}
@@ -157,8 +192,16 @@ export function ResultsPage({
           )}
           <button
             type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#34443A] bg-[#FFFFFF] border border-[#34443A]/15 hover:bg-[#EAE6DC]/60 rounded-lg transition-colors cursor-pointer no-print"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            Print Report
+          </button>
+          <button
+            type="button"
             onClick={() => onNavigate('scanner')}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-[#FFFFFF] bg-[#34443A] hover:bg-[#29362E] rounded-lg transition-colors cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-[#FFFFFF] bg-[#34443A] hover:bg-[#29362E] rounded-lg transition-colors cursor-pointer no-print"
           >
             <Camera className="w-3.5 h-3.5" />
             New Scan
@@ -302,6 +345,19 @@ export function ResultsPage({
                     <Plus className="w-3.5 h-3.5" />
                   )}
                   Log Meal to Today's Tracker
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveToPlates}
+                  disabled={savingPlate}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#34443A] bg-[#EAE6DC] hover:bg-[#A3B18A]/35 rounded-lg transition-colors cursor-pointer"
+                >
+                  {savingPlate ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Bookmark className="w-3.5 h-3.5" />
+                  )}
+                  Save as Favorite Plate
                 </button>
               </div>
               {logMessage && (
@@ -675,6 +731,60 @@ export function ResultsPage({
                   <li key={i}>· {tip}</li>
                 ))}
             </ul>
+          </div>
+        </div>
+
+        {/* Smart Kitchen Swaps */}
+        <div className="bg-[#FFFFFF] rounded-xl border border-[#34443A]/10 p-6 space-y-3">
+          <h3 className="text-sm font-semibold text-[#34443A]">
+            Smart Kitchen Swaps & Plate Balance
+          </h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-[#777B73] leading-relaxed">
+            {(() => {
+              const swaps: { title: string; detail: string }[] = [];
+              const names = scan.items.map((i) => i.foodName.toLowerCase()).join(' ');
+              const hasFried =
+                names.includes('fried') ||
+                names.includes('dodo') ||
+                names.includes('akara') ||
+                names.includes('puff') ||
+                scan.items.some((i) => i.cookingMethod === 'fried');
+
+              if (hasFried) {
+                swaps.push({
+                  title: 'Roast, Grill, or Steam Instead of Deep Frying',
+                  detail:
+                    'Switching fried plantain (dodo) or fried proteins to roasted plantain (bole) or grilled/steamed preparation reduces absorbed cooking oil by ~7–8 g fat (~65–75 kcal) per 100 g.',
+                });
+              }
+              if (scan.totalFibre < 6) {
+                swaps.push({
+                  title: 'Boost Plate Fibre with Leafy Greens or Beans',
+                  detail:
+                    'Adding 100 g steamed ugwu, efo riro, ewedu, or a side of moi moi / cucumber-tomato salad adds 3–5 g dietary fibre and slows post-meal glucose spikes.',
+                });
+              }
+              if (scan.totalProtein < 20) {
+                swaps.push({
+                  title: 'Add Lean Protein for Satiety',
+                  detail:
+                    'Pairing carbohydrate staples (rice, yam, eba, fufu) with grilled tilapia, boiled egg, chicken breast, or beans improves satiety and amino acid balance.',
+                });
+              }
+              if (swaps.length < 2) {
+                swaps.push({
+                  title: 'Flavour with Whole Aromatics & Reduce Extra Salt',
+                  detail:
+                    'Seasoning stews and soups with ginger, garlic, fresh scotch bonnet, and fermented locust beans (iru) delivers deep savoury flavour with less added sodium.',
+                });
+              }
+              return swaps.slice(0, 2).map((s, i) => (
+                <div key={i} className="space-y-1">
+                  <p className="font-semibold text-[#34443A]">{s.title}</p>
+                  <p>{s.detail}</p>
+                </div>
+              ));
+            })()}
           </div>
         </div>
 

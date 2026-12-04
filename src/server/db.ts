@@ -164,6 +164,42 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS user_targets (
+    user_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+    daily_calories INTEGER NOT NULL DEFAULT 2000,
+    protein_grams INTEGER NOT NULL DEFAULT 90,
+    carbs_grams INTEGER NOT NULL DEFAULT 240,
+    fat_grams INTEGER NOT NULL DEFAULT 65,
+    fibre_grams INTEGER NOT NULL DEFAULT 28,
+    water_ml INTEGER NOT NULL DEFAULT 2500,
+    goal_mode TEXT NOT NULL DEFAULT 'maintain',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS hydration_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    log_date TEXT NOT NULL,
+    amount_ml INTEGER NOT NULL,
+    beverage TEXT NOT NULL DEFAULT 'Water',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS saved_meals (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    meal_slot TEXT NOT NULL DEFAULT 'lunch',
+    total_calories INTEGER NOT NULL DEFAULT 0,
+    total_protein REAL NOT NULL DEFAULT 0,
+    total_carbs REAL NOT NULL DEFAULT 0,
+    total_fat REAL NOT NULL DEFAULT 0,
+    total_fibre REAL NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'Saved User Meal',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE INDEX IF NOT EXISTS idx_food_scans_user_created ON food_scans(user_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_scan_items_scan_id ON scan_items(scan_id);
   CREATE INDEX IF NOT EXISTS idx_api_logs_created ON api_usage_logs(created_at DESC);
@@ -171,6 +207,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_meal_plans_user ON meal_plans(user_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_grocery_user ON grocery_items(user_id, checked, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_assistant_user ON assistant_messages(user_id, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_hydration_user_date ON hydration_logs(user_id, log_date DESC);
+  CREATE INDEX IF NOT EXISTS idx_saved_meals_user ON saved_meals(user_id, created_at DESC);
 `);
 
 export function logApiUsage(params: {

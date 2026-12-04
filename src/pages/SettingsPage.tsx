@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
-import type { DietaryPreference } from '../shared/types';
+import type { DietaryPreference, UserNutritionTargets } from '../shared/types';
 import type { AppRoute } from '../components/Navbar';
 
 interface SettingsPageProps {
@@ -33,18 +33,38 @@ export function SettingsPage({ onNavigate }: SettingsPageProps) {
     user?.notificationPreferences.portionTips ?? true
   );
 
+  const [targets, setTargets] = useState<UserNutritionTargets>({
+    dailyCalories: 2000,
+    proteinGrams: 90,
+    carbsGrams: 240,
+    fatGrams: 65,
+    fibreGrams: 28,
+    waterMl: 2500,
+    goalMode: 'maintain',
+  });
+
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savingTargets, setSavingTargets] = useState(false);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    api
+      .getTargets()
+      .then((res) => setTargets(res.targets))
+      .catch(() => {});
+  }, [isAuthenticated]);
 
   if (!isAuthenticated || !user) {
     return (
       <div className="max-w-xl mx-auto px-4 py-16 text-center space-y-4">
         <h1 className="font-editorial text-3xl text-[#34443A]">Account Settings</h1>
         <p className="text-sm text-[#777B73]">
-          Sign in to configure dietary preferences, image retention privacy, and account password.
+          Sign in to configure dietary preferences, daily targets, image retention privacy, and
+          account password.
         </p>
         <button
           type="button"
@@ -78,6 +98,22 @@ export function SettingsPage({ onNavigate }: SettingsPageProps) {
     }
   };
 
+  const handleSaveTargets = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingTargets(true);
+    setStatusMsg(null);
+    setErrMsg(null);
+    try {
+      const res = await api.updateTargets(targets);
+      setTargets(res.targets);
+      setStatusMsg('Daily nutrition and hydration targets updated.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Unable to save daily targets.');
+    } finally {
+      setSavingTargets(false);
+    }
+  };
+
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
     setStatusMsg(null);
@@ -95,7 +131,7 @@ export function SettingsPage({ onNavigate }: SettingsPageProps) {
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-8 py-10 space-y-8">
       <div className="space-y-1">
-        <p className="text-xs font-medium text-[#777B73]">Personalization & Privacy</p>
+        <p className="text-xs font-medium text-[#777B73]">Personalization, Targets & Privacy</p>
         <h1 className="font-editorial text-3xl font-medium text-[#34443A]">Settings</h1>
       </div>
 
@@ -202,6 +238,59 @@ export function SettingsPage({ onNavigate }: SettingsPageProps) {
             className="px-5 py-2.5 text-xs font-medium text-[#FFFFFF] bg-[#34443A] hover:bg-[#29362E] rounded-lg cursor-pointer"
           >
             {saving ? 'Saving...' : 'Save Preferences'}
+          </button>
+        </div>
+      </form>
+
+      {/* Daily Nutrition & Hydration Targets */}
+      <form
+        onSubmit={handleSaveTargets}
+        className="bg-[#FFFFFF] rounded-2xl border border-[#34443A]/10 p-6 sm:p-8 space-y-5"
+      >
+        <div>
+          <h2 className="text-base font-semibold text-[#34443A]">
+            Daily Nutrition & Hydration Targets
+          </h2>
+          <p className="text-xs text-[#777B73] mt-0.5">
+            Used for progress rings on your Dashboard and Daily Tracker.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+          {[
+            { key: 'dailyCalories' as const, label: 'Energy (kcal)', min: 1000, max: 6000 },
+            { key: 'proteinGrams' as const, label: 'Protein (g)', min: 25, max: 400 },
+            { key: 'carbsGrams' as const, label: 'Carbs (g)', min: 20, max: 800 },
+            { key: 'fatGrams' as const, label: 'Fat (g)', min: 15, max: 300 },
+            { key: 'fibreGrams' as const, label: 'Fibre (g)', min: 10, max: 100 },
+            { key: 'waterMl' as const, label: 'Water (ml)', min: 500, max: 8000 },
+          ].map((f) => (
+            <div key={f.key} className="space-y-1">
+              <label className="block text-xs text-[#777B73]">{f.label}</label>
+              <input
+                type="number"
+                min={f.min}
+                max={f.max}
+                value={targets[f.key]}
+                onChange={(e) =>
+                  setTargets((prev) => ({
+                    ...prev,
+                    [f.key]: Number(e.target.value) || prev[f.key],
+                  }))
+                }
+                className="w-full rounded-lg border border-[#34443A]/15 bg-[#F7F6F0] px-3 py-2 text-sm font-mono tabular-nums text-[#34443A]"
+              />
+            </div>
+          ))}
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={savingTargets}
+            className="px-5 py-2.5 text-xs font-medium text-[#FFFFFF] bg-[#34443A] hover:bg-[#29362E] rounded-lg cursor-pointer"
+          >
+            {savingTargets ? 'Saving...' : 'Save Daily Targets'}
           </button>
         </div>
       </form>

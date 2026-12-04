@@ -265,7 +265,7 @@ function NutriScanAppShell() {
       case 'history':
         return <HistoryPage onNavigate={navigate} onOpenScan={handleOpenSavedScan} />;
       case 'explorer':
-        return <ExplorerPage onAddToCompare={handleAddToCompare} />;
+        return <ExplorerPage onAddToCompare={handleAddToCompare} onNavigate={navigate} />;
       case 'compare':
         return <ComparePage initialFoodA={compareFood} />;
       case 'tracker':

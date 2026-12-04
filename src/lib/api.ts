@@ -4,15 +4,21 @@ import type {
   AuthSession,
   BarcodeProductResult,
   CookingMethod,
+  DailyCoachBrief,
   DailyMealLog,
   DietaryPreference,
   FoodScanRecord,
   GroceryItem,
+  HydrationLog,
   MealPlanRecord,
   MealRecommendation,
   MealSlot,
   NutritionCatalogFood,
   NutritionLabelResult,
+  ParsedQuickMealItem,
+  SavedMealItemSnapshot,
+  SavedMealTemplate,
+  UserNutritionTargets,
   UserProfile,
   WeeklyReportData,
 } from '../shared/types';
@@ -291,6 +297,64 @@ export const api = {
   // Weekly Report
   getWeeklyReport: () =>
     request<{ report: WeeklyReportData }>('/api/reports/weekly'),
+
+  // Nutrition Targets & Hydration
+  getTargets: () =>
+    request<{ targets: UserNutritionTargets }>('/api/user/targets'),
+
+  updateTargets: (payload: UserNutritionTargets) =>
+    request<{ targets: UserNutritionTargets }>('/api/user/targets', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getHydrationLogs: (date: string) =>
+    request<{ date: string; logs: HydrationLog[]; totalMl: number }>(
+      `/api/tracker/hydration?date=${encodeURIComponent(date)}`
+    ),
+
+  addHydrationLog: (payload: { logDate: string; amountMl: number; beverage?: string }) =>
+    request<{ log: HydrationLog }>('/api/tracker/hydration', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteHydrationLog: (id: string) =>
+    request<{ success: boolean }>(`/api/tracker/hydration/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Natural Language Quick Meal Parser
+  parseQuickMeal: (text: string) =>
+    request<{ items: ParsedQuickMealItem[] }>('/api/tracker/parse-meal', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
+
+  // Saved Favorite Meals
+  listSavedMeals: () => request<{ meals: SavedMealTemplate[] }>('/api/saved-meals'),
+
+  createSavedMeal: (payload: {
+    title: string;
+    mealSlot: MealSlot;
+    items: SavedMealItemSnapshot[];
+    source?: string;
+  }) =>
+    request<{ meal: SavedMealTemplate }>('/api/saved-meals', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSavedMeal: (id: string) =>
+    request<{ success: boolean }>(`/api/saved-meals/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Dashboard AI Nutrition Coach Brief
+  getCoachBrief: () =>
+    request<{ brief: DailyCoachBrief }>('/api/dashboard/coach-brief', {
+      method: 'POST',
+    }),
 
   // User Profile & Settings
   getProfile: () => request<{ user: UserProfile }>('/api/user/profile'),

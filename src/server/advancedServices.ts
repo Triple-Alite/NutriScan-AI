@@ -3,16 +3,20 @@ import type {
   AnalyzedFoodItem,
   AssistantMessage,
   CookingMethod,
+  DailyCoachBrief,
   DietaryPreference,
   MealPlanDay,
   MealRecommendation,
+  MealSlot,
   NutritionLabelResult,
+  ParsedQuickMealItem,
+  UserNutritionTargets,
 } from '../shared/types.ts';
 import {
   GeminiConfigError,
   GeminiUpstreamError,
 } from './geminiService.ts';
-import { NUTRITION_CATALOG, searchNutritionFoods } from './nutritionCatalog.ts';
+import { matchFoodToCatalog, NUTRITION_CATALOG, searchNutritionFoods } from './nutritionCatalog.ts';
 
 const MEDICAL_DISCLAIMER =
   'NutriScan AI provides informational nutritional estimates and general dietary guidance only. It does not diagnose medical conditions or substitute for qualified dietetic or medical care.';
@@ -164,6 +168,7 @@ export async function askNutritionAssistant(params: {
   history: AssistantMessage[];
   dietaryPreferences: DietaryPreference[];
   recentMealsSummary?: string;
+  todayContextSummary?: string;
 }): Promise<{ answer: string; referencedFoods: string[] }> {
   const ai = getClient();
 
@@ -197,6 +202,7 @@ Rules:
 
 Verified Reference Data from NutriScan Catalog:
 ${groundingText}
+${params.todayContextSummary ? `\nUser's Live Progress Today:\n${params.todayContextSummary}` : ''}
 ${params.recentMealsSummary ? `\nUser Recent Recorded Meals:\n${params.recentMealsSummary}` : ''}`;
 
   const prompt = historyText
@@ -506,5 +512,246 @@ For each day include breakfast, lunch, dinner, and snack with ingredient names, 
     title: parsed.title || `${params.durationType === 'weekly' ? '7-Day' : 'Daily'} Nutrition Plan`,
     days,
     disclaimer: MEDICAL_DISCLAIMER,
+  };
+}
+
+export async function parseNaturalLanguageMeal(params: {
+  text: string;
+  dietaryPreferences: DietaryPreference[];
+}): Promise<ParsedQuickMealItem[]> {
+  const ai = getClient();
+
+  const catalogHints = NUTRITION_CATALOG.slice(0, 24)
+    .map(
+      (f) =>
+        `${f.name} (${f.servingSize}${f.servingUnit}): ${f.calories}kcal, P:${f.protein}g, C:${f.carbohydrates}g, F:${f.fat}g, Fib:${f.fibre}g`
+    )
+    .join('\n');
+
+  const resp = await callGeminiWithRetry((abortSignal) =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Parse this meal description into individual food components with realistic portion weights in grams (or ml for drinks), cooking method, and estimated macros:
+"${params.text}"
+
+User dietary context: ${params.dietaryPreferences.join(', ')}.
+Reference food benchmarks (West African FAO/INFOODS & USDA):
+${catalogHints}
+
+Break combined meals into clear individual components (for example, rice + chicken + plantain separately).`,
+      config: {
+        abortSignal,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  foodName: { type: Type.STRING },
+                  servingAmount: { type: Type.NUMBER },
+                  servingUnit: { type: Type.STRING },
+                  cookingMethod: {
+                    type: Type.STRING,
+                    enum: ['original', 'boiled', 'steamed', 'grilled', 'baked', 'roasted', 'fried'],
+                  },
+                  calories: { type: Type.NUMBER },
+                  protein: { type: Type.NUMBER },
+                  carbohydrates: { type: Type.NUMBER },
+                  fat: { type: Type.NUMBER },
+                  fibre: { type: Type.NUMBER },
+                  source: { type: Type.STRING },
+                },
+                required: [
+                  'foodName',
+                  'servingAmount',
+                  'servingUnit',
+                  'cookingMethod',
+                  'calories',
+                  'protein',
+                  'carbohydrates',
+                  'fat',
+                  'fibre',
+                  'source',
+                ],
+              },
+            },
+          },
+          required: ['items'],
+        },
+      },
+    })
+  );
+
+  const parsed = JSON.parse((resp.text || '{"items":[]}').trim()) as {
+    items?: Array<{
+      foodName: string;
+      servingAmount: number;
+      servingUnit: string;
+      cookingMethod: CookingMethod;
+      calories: number;
+      protein: number;
+      carbohydrates: number;
+      fat: number;
+      fibre: number;
+      source: string;
+    }>;
+  };
+
+  return (parsed.items || []).slice(0, 10).map((it) => {
+    const cleanAmount = Math.max(10, Math.min(2500, Math.round(Number(it.servingAmount) || 100)));
+    const catalogMatch = matchFoodToCatalog(it.foodName);
+    if (catalogMatch && (it.servingUnit || 'g').toLowerCase().startsWith('g')) {
+      const scale = cleanAmount / (catalogMatch.servingSize || 100);
+      let baseItem: AnalyzedFoodItem = {
+        foodName: catalogMatch.name,
+        foodCategory: 'prepared_meal',
+        observedVisualCues: [],
+        inferredIngredients: [],
+        uncertainties: [],
+        estimatedPortion: cleanAmount,
+        portionUnit: catalogMatch.servingUnit,
+        portionMultiplier: 1,
+        estimatedCalories: Math.round(catalogMatch.calories * scale),
+        protein: Number((catalogMatch.protein * scale).toFixed(1)),
+        carbohydrates: Number((catalogMatch.carbohydrates * scale).toFixed(1)),
+        fat: Number((catalogMatch.fat * scale).toFixed(1)),
+        fibre: Number((catalogMatch.fibre * scale).toFixed(1)),
+        sugar: null,
+        sodium: null,
+        saturatedFat: null,
+        micronutrients: [],
+        nutritionalSource: catalogMatch.source,
+        confidenceScore: 0.9,
+      };
+      if (it.cookingMethod && it.cookingMethod !== 'original') {
+        baseItem = applyCookingMethodAdjustment(baseItem, it.cookingMethod);
+      }
+      return {
+        foodName: baseItem.foodName,
+        servingAmount: cleanAmount,
+        servingUnit: baseItem.portionUnit,
+        cookingMethod: it.cookingMethod || 'original',
+        calories: Math.max(0, Math.round(baseItem.estimatedCalories ?? it.calories)),
+        protein: Number(Math.max(0, baseItem.protein ?? it.protein).toFixed(1)),
+        carbohydrates: Number(Math.max(0, baseItem.carbohydrates ?? it.carbohydrates).toFixed(1)),
+        fat: Number(Math.max(0, baseItem.fat ?? it.fat).toFixed(1)),
+        fibre: Number(Math.max(0, baseItem.fibre ?? it.fibre).toFixed(1)),
+        source: baseItem.nutritionalSource,
+        catalogId: catalogMatch.id,
+      };
+    }
+
+    return {
+      foodName: (it.foodName || 'Food item').trim().slice(0, 120),
+      servingAmount: cleanAmount,
+      servingUnit: (it.servingUnit || 'g').trim().slice(0, 16),
+      cookingMethod: it.cookingMethod || 'original',
+      calories: Math.max(0, Math.round(Number(it.calories) || 0)),
+      protein: Number(Math.max(0, Number(it.protein) || 0).toFixed(1)),
+      carbohydrates: Number(Math.max(0, Number(it.carbohydrates) || 0).toFixed(1)),
+      fat: Number(Math.max(0, Number(it.fat) || 0).toFixed(1)),
+      fibre: Number(Math.max(0, Number(it.fibre) || 0).toFixed(1)),
+      source: (it.source || 'AI Estimated Composition').slice(0, 100),
+      catalogId: null,
+    };
+  });
+}
+
+export async function generateDailyCoachBrief(params: {
+  firstName: string;
+  dietaryPreferences: DietaryPreference[];
+  targets: UserNutritionTargets;
+  consumed: {
+    calories: number;
+    protein: number;
+    carbs: number;
+    fat: number;
+    fibre: number;
+    waterMl: number;
+  };
+  loggedFoodNames: string[];
+}): Promise<DailyCoachBrief> {
+  const ai = getClient();
+
+  const remainingCals = params.targets.dailyCalories - params.consumed.calories;
+  const remainingProtein = Math.max(0, Number((params.targets.proteinGrams - params.consumed.protein).toFixed(1)));
+  const remainingFibre = Math.max(0, Number((params.targets.fibreGrams - params.consumed.fibre).toFixed(1)));
+
+  const resp = await callGeminiWithRetry((abortSignal) =>
+    ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Generate a calm, concise daily nutrition coaching brief for ${params.firstName}.
+Dietary preferences: ${params.dietaryPreferences.join(', ')}
+Goal mode: ${params.targets.goalMode}
+Today's targets: ${params.targets.dailyCalories} kcal, ${params.targets.proteinGrams}g protein, ${params.targets.carbsGrams}g carbs, ${params.targets.fatGrams}g fat, ${params.targets.fibreGrams}g fibre, ${params.targets.waterMl} ml water.
+Today's recorded intake: ${params.consumed.calories} kcal, ${params.consumed.protein}g protein, ${params.consumed.carbs}g carbs, ${params.consumed.fat}g fat, ${params.consumed.fibre}g fibre, ${params.consumed.waterMl} ml hydration.
+Remaining budget: ${remainingCals} kcal, ~${remainingProtein}g protein, ~${remainingFibre}g fibre.
+Foods logged today: ${params.loggedFoodNames.length > 0 ? params.loggedFoodNames.join(', ') : 'Nothing logged yet today'}.
+
+Provide:
+1. A short headline (max 10 words).
+2. whatsWorking: 1-2 sentences highlighting what is going well (or an encouraging starting note if nothing logged yet).
+3. focusNext: 1-2 sentences identifying the practical priority for the rest of today (protein, fibre, hydration, or meal balance).
+4. suggestedAddition: 1 practical Nigerian/African or global meal/snack matched to the remaining calorie & nutrient budget.`,
+      config: {
+        abortSignal,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            headline: { type: Type.STRING },
+            whatsWorking: { type: Type.STRING },
+            focusNext: { type: Type.STRING },
+            suggestedAddition: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                mealSlot: {
+                  type: Type.STRING,
+                  enum: ['breakfast', 'lunch', 'dinner', 'snack'],
+                },
+                reason: { type: Type.STRING },
+                calories: { type: Type.NUMBER },
+                protein: { type: Type.NUMBER },
+                carbohydrates: { type: Type.NUMBER },
+                fat: { type: Type.NUMBER },
+                fibre: { type: Type.NUMBER },
+              },
+              required: ['title', 'mealSlot', 'reason', 'calories', 'protein', 'carbohydrates', 'fat', 'fibre'],
+            },
+          },
+          required: ['headline', 'whatsWorking', 'focusNext', 'suggestedAddition'],
+        },
+      },
+    })
+  );
+
+  const parsed = JSON.parse((resp.text || '{}').trim()) as Omit<DailyCoachBrief, 'generatedAt'>;
+  return {
+    headline: parsed.headline || 'Steady progress toward your daily balance',
+    whatsWorking:
+      parsed.whatsWorking ||
+      'Your targets are calibrated and ready to guide meals and hydration through the day.',
+    focusNext:
+      parsed.focusNext ||
+      'Aim to include a clear protein source, leafy greens or vegetables, and steady water intake in your next meal.',
+    suggestedAddition: {
+      title: parsed.suggestedAddition?.title || 'Steamed Moi Moi with Fresh Cucumber Salad',
+      mealSlot: (parsed.suggestedAddition?.mealSlot as MealSlot) || 'snack',
+      reason:
+        parsed.suggestedAddition?.reason ||
+        'Adds plant protein and dietary fibre without excessive added oil.',
+      calories: Math.max(40, Math.round(parsed.suggestedAddition?.calories || 240)),
+      protein: Number(Math.max(0, parsed.suggestedAddition?.protein || 14).toFixed(1)),
+      carbohydrates: Number(Math.max(0, parsed.suggestedAddition?.carbohydrates || 24).toFixed(1)),
+      fat: Number(Math.max(0, parsed.suggestedAddition?.fat || 8).toFixed(1)),
+      fibre: Number(Math.max(0, parsed.suggestedAddition?.fibre || 6).toFixed(1)),
+    },
+    generatedAt: new Date().toISOString(),
   };
 }

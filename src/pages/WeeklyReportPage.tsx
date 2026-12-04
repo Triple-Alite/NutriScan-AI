@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Download, Printer, RefreshCw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import type { WeeklyReportData } from '../shared/types';
@@ -7,6 +7,12 @@ import type { AppRoute } from '../components/Navbar';
 
 interface WeeklyReportPageProps {
   onNavigate: (route: AppRoute) => void;
+}
+
+function escapeCsvField(val: string | number): string {
+  const raw = String(val ?? '');
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
@@ -34,6 +40,44 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAuthenticated]);
 
+  const handleExportCsv = () => {
+    if (!report) return;
+    const headers = [
+      'Date',
+      'Day',
+      'Scan Calories (kcal)',
+      'Tracker Calories (kcal)',
+      'Total Calories (kcal)',
+      'Protein (g)',
+      'Carbohydrates (g)',
+      'Fat (g)',
+      'Hydration (ml)',
+    ];
+    const rows = report.dailySeries.map((d) =>
+      [
+        escapeCsvField(d.date),
+        escapeCsvField(d.label),
+        escapeCsvField(d.scanCalories),
+        escapeCsvField(d.trackerCalories),
+        escapeCsvField(d.totalCalories),
+        escapeCsvField(d.protein),
+        escapeCsvField(d.carbohydrates),
+        escapeCsvField(d.fat),
+        escapeCsvField(d.waterMl),
+      ].join(',')
+    );
+    const csv = [headers.map(escapeCsvField).join(','), ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `nutriscan-weekly-${report.startDate}-to-${report.endDate}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   if (!isAuthenticated) {
     return (
       <div className="max-w-3xl mx-auto px-4 sm:px-8 py-16">
@@ -42,8 +86,8 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
             Weekly Nutrition Report
           </h1>
           <p className="text-sm text-[#777B73] max-w-md mx-auto">
-            Sign in to view 7-day calorie trends, macronutrient distribution, and frequently
-            scanned foods across your scans and meal logs.
+            Sign in to view 7-day calorie trends, macronutrient distribution, hydration consistency,
+            and CSV/printable nutrition reports.
           </p>
           <button
             type="button"
@@ -58,8 +102,11 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
   }
 
   const maxDayCals = report
-    ? Math.max(1000, ...report.dailySeries.map((d) => d.totalCalories))
+    ? Math.max(report.calorieTarget || 1000, ...report.dailySeries.map((d) => d.totalCalories), 1000)
     : 1000;
+  const maxWaterMl = report
+    ? Math.max(2500, ...report.dailySeries.map((d) => d.waterMl))
+    : 2500;
 
   const macroSum = report
     ? report.macroTotals.protein * 4 +
@@ -83,14 +130,34 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
             Weekly Nutrition Report
           </h1>
         </div>
-        <button
-          type="button"
-          onClick={loadReport}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-[#34443A] bg-[#EAE6DC] rounded-lg cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh Report
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 no-print">
+          <button
+            type="button"
+            onClick={loadReport}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#34443A] bg-[#EAE6DC] hover:bg-[#A3B18A]/35 rounded-lg cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
+          <button
+            type="button"
+            disabled={!report}
+            onClick={handleExportCsv}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#34443A] bg-[#FFFFFF] border border-[#34443A]/15 hover:bg-[#EAE6DC]/60 rounded-lg disabled:opacity-45 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export CSV
+          </button>
+          <button
+            type="button"
+            disabled={!report}
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFFFF] bg-[#34443A] hover:bg-[#29362E] rounded-lg disabled:opacity-45 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            Print Report
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -104,7 +171,16 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
       ) : (
         <>
           {/* Weekly KPI Row */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-6 gap-4">
+            <div className="bg-[#FFFFFF] rounded-xl border border-[#34443A]/10 p-5">
+              <p className="text-xs text-[#777B73]">Active Streak</p>
+              <p className="text-2xl font-semibold text-[#34443A] font-mono tabular-nums mt-1">
+                {report.streakDays}{' '}
+                <span className="text-xs font-sans">
+                  {report.streakDays === 1 ? 'day' : 'days'}
+                </span>
+              </p>
+            </div>
             <div className="bg-[#FFFFFF] rounded-xl border border-[#34443A]/10 p-5">
               <p className="text-xs text-[#777B73]">Total Recorded Energy</p>
               <p className="text-2xl font-semibold text-[#34443A] font-mono tabular-nums mt-1">
@@ -114,13 +190,22 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
             <div className="bg-[#FFFFFF] rounded-xl border border-[#34443A]/10 p-5">
               <p className="text-xs text-[#777B73]">Active Day Average</p>
               <p className="text-2xl font-semibold text-[#34443A] font-mono tabular-nums mt-1">
-                {report.avgDailyCalories} <span className="text-xs font-sans">kcal/day</span>
+                {report.avgDailyCalories}{' '}
+                <span className="text-xs font-sans text-[#777B73]">
+                  / {report.calorieTarget} kcal
+                </span>
               </p>
             </div>
             <div className="bg-[#FFFFFF] rounded-xl border border-[#34443A]/10 p-5">
               <p className="text-xs text-[#777B73]">Photo Scans & Tracker Logs</p>
               <p className="text-2xl font-semibold text-[#34443A] font-mono tabular-nums mt-1">
                 {report.totalScansRecorded} / {report.totalMealsLogged}
+              </p>
+            </div>
+            <div className="bg-[#FFFFFF] rounded-xl border border-[#34443A]/10 p-5">
+              <p className="text-xs text-[#777B73]">Avg Daily Hydration</p>
+              <p className="text-2xl font-semibold text-[#34443A] font-mono tabular-nums mt-1">
+                {report.avgDailyWaterMl} <span className="text-xs font-sans">ml</span>
               </p>
             </div>
             <div className="bg-[#EAE6DC]/75 rounded-xl border border-[#34443A]/10 p-5">
@@ -135,9 +220,14 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
             {/* Stacked Calorie Bar Chart */}
             <div className="lg:col-span-7 bg-[#FFFFFF] rounded-2xl border border-[#34443A]/10 p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-base font-semibold text-[#34443A]">
-                  Daily Energy Breakdown (Scans vs. Meal Logs)
-                </h2>
+                <div>
+                  <h2 className="text-base font-semibold text-[#34443A]">
+                    Daily Energy Breakdown (Scans vs. Meal Logs)
+                  </h2>
+                  <p className="text-xs text-[#777B73] font-mono tabular-nums">
+                    Reference goal: {report.calorieTarget} kcal/day
+                  </p>
+                </div>
                 <div className="flex items-center gap-4 text-xs text-[#777B73]">
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2.5 h-2.5 rounded-xs bg-[#34443A]" /> Photo Scans
@@ -211,6 +301,46 @@ export function WeeklyReportPage({ onNavigate }: WeeklyReportPageProps) {
                     <p className="font-sans text-[#777B73]">Fat ({fPct}%)</p>
                     <p className="font-semibold text-[#34443A]">{report.macroTotals.fat} g</p>
                   </div>
+                </div>
+              </div>
+
+              <div className="pt-4 border-t border-[#34443A]/10 space-y-2.5">
+                <h3 className="text-sm font-semibold text-[#34443A]">Tracker Energy by Meal Slot</h3>
+                <div className="grid grid-cols-4 gap-2 text-xs font-mono tabular-nums">
+                  {[
+                    { label: 'Breakfast', val: report.mealSlotTotals.breakfast },
+                    { label: 'Lunch', val: report.mealSlotTotals.lunch },
+                    { label: 'Dinner', val: report.mealSlotTotals.dinner },
+                    { label: 'Snacks', val: report.mealSlotTotals.snack },
+                  ].map((s) => (
+                    <div key={s.label} className="rounded-lg bg-[#F7F6F0] p-2.5 border border-[#34443A]/8">
+                      <p className="font-sans text-[11px] text-[#777B73]">{s.label}</p>
+                      <p className="font-semibold text-[#34443A] mt-0.5">{s.val} kcal</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-4 border-t border-[#34443A]/10 space-y-3">
+                <h3 className="text-sm font-semibold text-[#34443A]">7-Day Hydration Consistency</h3>
+                <div className="grid grid-cols-7 gap-2 items-end h-20">
+                  {report.dailySeries.map((day) => {
+                    const hPct = Math.round((day.waterMl / maxWaterMl) * 100);
+                    return (
+                      <div key={day.date} className="flex flex-col items-center gap-1 h-full justify-end">
+                        <div className="w-full bg-[#F7F6F0] rounded-t-sm h-12 flex items-end overflow-hidden border border-[#34443A]/8">
+                          <div
+                            style={{ height: `${hPct}%` }}
+                            className="w-full bg-[#A3B18A]"
+                            title={`${day.waterMl} ml`}
+                          />
+                        </div>
+                        <span className="text-[10px] font-mono tabular-nums text-[#777B73]">
+                          {day.waterMl > 0 ? `${(day.waterMl / 1000).toFixed(1)}L` : '0'}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
